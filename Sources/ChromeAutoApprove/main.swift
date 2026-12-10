@@ -31,6 +31,18 @@ func runStatus() {
     print("Require Client Guard  : \(config.requireAutomationClientRunning ? "YES" : "NO")")
     print("LaunchAgent Installed : \(launchAgent.isInstalled() ? "YES (\(launchAgent.plistURL.path))" : "NO")")
     print("Running Browsers (\(browsers.count))  : \(browsers.map { "\($0.bundleIdentifier ?? "?")(pid=\($0.processIdentifier))" }.joined(separator: ", "))")
+    var allPeers: [DevToolsPeerConnection] = []
+    for app in browsers {
+        guard let bid = app.bundleIdentifier else { continue }
+        let peers = RequestOriginTracker.connectedPeers(forBrowserPID: app.processIdentifier, bundleIdentifier: bid)
+        allPeers.append(contentsOf: peers)
+    }
+    print("Active DevTools Peers (\(allPeers.count)):")
+    for peer in allPeers {
+        let chain = RequestOriginFormatter.formatChain(for: peer, maxAncestors: 4)
+        let cwdDesc = peer.cwd ?? "-"
+        print("  - \(chain) (pid=\(peer.pid), \(peer.localPort)->\(peer.chromePort), cwd=\(cwdDesc))")
+    }
     print("Detected Clients (\(clients.count))  :")
     for c in clients {
         print("  - pid=\(c.pid) [\(c.matchedKeyword)] \(c.commandSummary)")
@@ -84,14 +96,16 @@ func runOnce() {
         exit(0)
     }
     for dialog in matches {
+        let peers = RequestOriginTracker.connectedPeers(forBrowserPID: dialog.pid, bundleIdentifier: dialog.bundleIdentifier)
+        let origin = RequestOriginFormatter.summarize(currentPeers: peers, baselineKeys: [])
         let err = scanner.pressButton(dialog.allowButton)
         if err == .success {
             logger.log(
                 level: "APPROVED",
-                "CLI --once 已点击「\(dialog.match.allowButtonLabel)」（规则：\(dialog.match.matchedRule)，pid=\(dialog.pid)）",
+                "CLI --once 已点击「\(dialog.match.allowButtonLabel)」| 来源：\(origin.detailedDescription) | 规则：\(dialog.match.matchedRule) | pid=\(dialog.pid)",
                 countAsApproval: true
             )
-            print("PRESSED: pid=\(dialog.pid) button=\(dialog.match.allowButtonLabel) rule=\(dialog.match.matchedRule)")
+            print("PRESSED: pid=\(dialog.pid) button=\(dialog.match.allowButtonLabel) rule=\(dialog.match.matchedRule) origin=\(origin.detailedDescription)")
         } else {
             fputs("FAILED: AXPress returned \(err.rawValue)\n", stderr)
             exit(1)

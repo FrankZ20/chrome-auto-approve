@@ -46,7 +46,7 @@ public enum ClientProcessGuard {
         return matches
     }
 
-    private static func listAllPIDs() -> [pid_t] {
+    public static func listAllPIDs() -> [pid_t] {
         // proc_listallpids returns the NUMBER of PIDs (not bytes),
         // while its buffersize parameter is in bytes.
         let estimatedCount = proc_listallpids(nil, 0)
@@ -60,7 +60,7 @@ public enum ClientProcessGuard {
         return Array(pids.prefix(min(Int(actualCount), pids.count)))
     }
 
-    private static func commandLine(for pid: pid_t) -> String? {
+    public static func commandLine(for pid: pid_t) -> String? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {

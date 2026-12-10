@@ -173,6 +173,81 @@ struct ChromeAutoApproveCoreTestRunner {
                 try expect(logger.recent(limit: 5).count == 2, "Expected 2 recent records")
                 let content = try String(contentsOf: logURL, encoding: .utf8)
                 try expect(content.contains("[APPROVED] approved dialog"), "Log file should contain approval line")
+            }),
+            ("Formats readable ancestor chain and skips shell/npm noise", {
+                let peer = DevToolsPeerConnection(
+                    pid: 80415,
+                    localPort: 62161,
+                    chromePort: 9222,
+                    processName: "node",
+                    commandLine: "chrome-devtools-mcp",
+                    cwd: "/Users/example/workspace/demo-app",
+                    ancestors: [
+                        ProcessAncestor(pid: 80266, name: "npm", commandLine: "npm exec chrome-devtools-mcp@latest --autoConnect"),
+                        ProcessAncestor(pid: 80262, name: "agy", commandLine: "agy --project demo-app"),
+                        ProcessAncestor(pid: 80216, name: "-fish", commandLine: "-/opt/homebrew/bin/fish"),
+                        ProcessAncestor(pid: 80215, name: "login", commandLine: "/usr/bin/login -flp example"),
+                        ProcessAncestor(pid: 1965, name: "ghostty", commandLine: "/Applications/Ghostty.app/Contents/MacOS/ghostty")
+                    ]
+                )
+                let chain = RequestOriginFormatter.formatChain(for: peer, maxAncestors: 2)
+                try expect(chain == "Ghostty → agy → chrome-devtools-mcp", "Unexpected chain: \(chain)")
+
+                let summary = RequestOriginFormatter.summarize(currentPeers: [peer], baselineKeys: [])
+                try expect(summary.isNewlyDetected, "Expected newly detected peer")
+                try expect(summary.shortDescription == "Ghostty → agy → chrome-devtools-mcp（demo-app，pid=80415）", "Unexpected short: \(summary.shortDescription)")
+                try expect(summary.detailedDescription.contains("62161→9222"), "Expected port pair in detail")
+                try expect(summary.detailedDescription.contains("cwd=/Users/example/workspace/demo-app"), "Expected cwd in detail")
+            }),
+            ("Diffs newly connected peer against existing baseline connections", {
+                let oldPeer = DevToolsPeerConnection(
+                    pid: 1001,
+                    localPort: 50001,
+                    chromePort: 9222,
+                    processName: "chrome-devtools-mcp",
+                    commandLine: "chrome-devtools-mcp",
+                    cwd: "/Users/example/old-repo",
+                    ancestors: [ProcessAncestor(pid: 1000, name: "claude", commandLine: "claude")]
+                )
+                let newPeer = DevToolsPeerConnection(
+                    pid: 2002,
+                    localPort: 50002,
+                    chromePort: 9222,
+                    processName: "node",
+                    commandLine: "node /tmp/playwright-core/cliDaemon.js",
+                    cwd: "/Users/example/new-repo",
+                    ancestors: [ProcessAncestor(pid: 2000, name: "codex", commandLine: "codex")]
+                )
+
+                let summary = RequestOriginFormatter.summarize(
+                    currentPeers: [oldPeer, newPeer],
+                    baselineKeys: [oldPeer.connectionKey]
+                )
+                try expect(summary.isNewlyDetected, "Expected only newPeer as newly detected")
+                try expect(summary.peers == [newPeer], "Expected only newPeer in summary.peers")
+                try expect(summary.shortDescription.contains("codex → playwright"), "Expected newPeer chain in short description")
+                try expect(summary.shortDescription.contains("new-repo"), "Expected newPeer folder in short description")
+            }),
+            ("Matches whitelist keywords on peer command line or ancestors", {
+                let unknownPeer = DevToolsPeerConnection(
+                    pid: 3003,
+                    localPort: 51111,
+                    chromePort: 9222,
+                    processName: "curl",
+                    commandLine: "curl http://127.0.0.1:9222/json",
+                    ancestors: [ProcessAncestor(pid: 3000, name: "zsh", commandLine: "zsh")]
+                )
+                try expect(unknownPeer.matchesKeywords(AppConfig.defaultClientKeywords) == nil, "curl must not match default whitelist")
+
+                let mcpPeer = DevToolsPeerConnection(
+                    pid: 3004,
+                    localPort: 51112,
+                    chromePort: 9222,
+                    processName: "node",
+                    commandLine: "node index.js",
+                    ancestors: [ProcessAncestor(pid: 3001, name: "npm", commandLine: "npm exec chrome-devtools-mcp@latest")]
+                )
+                try expect(mcpPeer.matchesKeywords(AppConfig.defaultClientKeywords) == "chrome-devtools-mcp", "Expected ancestor match")
             })
         ]
 

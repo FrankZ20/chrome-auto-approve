@@ -9,6 +9,7 @@ final class ApproveController: NSObject {
         let firstSeenAt: Date
         let matchedRule: String
         let buttonLabel: String
+        var origin: RequestOriginSummary
         var lastAttemptAt: Date?
         var attempts: Int = 0
         var gaveUp: Bool = false
@@ -22,6 +23,12 @@ final class ApproveController: NSObject {
     private(set) var config: AppConfig
     private(set) var isTrusted: Bool = false
     private(set) var detectedClients: [DetectedClientProcess] = []
+    private(set) var activeDevToolsPeers: [DevToolsPeerConnection] = []
+
+    /// Tracks when each Chrome DevTools peer connection key (`pid:localPort->chromePort`) was first seen.
+    /// Peers already present at startup or older than `newPeerWindowSeconds` form the baseline.
+    private var peerFirstSeenAt: [String: Date] = [:]
+    private let newPeerWindowSeconds: TimeInterval = 8.0
 
     private var activeDialogs: [String: DialogAttemptState] = [:]
     private var scanTimer: Timer?
@@ -46,6 +53,7 @@ final class ApproveController: NSObject {
     func start() {
         isTrusted = AXScanner.isTrusted(prompt: false)
         refreshDetectedClients()
+        refreshActivePeers(markAllAsBaseline: true)
 
         if !isTrusted {
             logger.log(level: "WARN", "尚未获得 macOS 辅助功能权限，请在系统设置中授权 ChromeAutoApprove。")
@@ -136,6 +144,14 @@ final class ApproveController: NSObject {
             return
         }
 
+        refreshActivePeers(markAllAsBaseline: false)
+        logger.log(level: "DIAG", "当前 Chrome DevTools 活跃连接数：\(activeDevToolsPeers.count)")
+        for peer in activeDevToolsPeers {
+            let chain = RequestOriginFormatter.formatChain(for: peer, maxAncestors: 4)
+            let cwdDesc = peer.cwd ?? "-"
+            logger.log(level: "DIAG", "  [PEER] \(chain) (pid=\(peer.pid), \(peer.localPort)→\(peer.chromePort), cwd=\(cwdDesc))")
+        }
+
         let summaries = scanner.inspectChromeNativeDialogs(bundleIDs: config.browserBundleIDs)
         logger.log(level: "DIAG", "手动诊断完成：检测到 \(summaries.count) 个 Chrome 原生窗口/弹窗容器。")
         for (idx, item) in summaries.enumerated() {
@@ -204,6 +220,9 @@ final class ApproveController: NSObject {
         let prevTrusted = isTrusted
         isTrusted = AXScanner.isTrusted(prompt: false)
         refreshDetectedClients()
+        if activeDialogs.isEmpty {
+            refreshActivePeers(markAllAsBaseline: false)
+        }
 
         // Check timed auto-disable expiration
         if config.isEnabled, let deadline = config.autoDisableAt, Date() >= deadline {
@@ -235,6 +254,69 @@ final class ApproveController: NSObject {
         detectedClients = ClientProcessGuard.detectRunningClients(keywords: config.allowedClientKeywords)
     }
 
+    private func refreshActivePeers(markAllAsBaseline: Bool) {
+        let now = Date()
+        var allPeers: [DevToolsPeerConnection] = []
+        for app in AXScanner.runningBrowsers(bundleIDs: config.browserBundleIDs) {
+            guard let bid = app.bundleIdentifier else { continue }
+            let peers = RequestOriginTracker.connectedPeers(forBrowserPID: app.processIdentifier, bundleIdentifier: bid)
+            allPeers.append(contentsOf: peers)
+        }
+        activeDevToolsPeers = allPeers
+
+        let currentKeys = Set(allPeers.map(\.connectionKey))
+        // Prune disconnected peers
+        peerFirstSeenAt = peerFirstSeenAt.filter { currentKeys.contains($0.key) }
+
+        for key in currentKeys where peerFirstSeenAt[key] == nil {
+            peerFirstSeenAt[key] = markAllAsBaseline ? .distantPast : now
+        }
+    }
+
+    private func resolveOrigin(forBrowserPID pid: pid_t, bundleIdentifier: String, now: Date) -> RequestOriginSummary {
+        let currentPeers = RequestOriginTracker.connectedPeers(forBrowserPID: pid, bundleIdentifier: bundleIdentifier)
+        activeDevToolsPeers = currentPeers
+
+        let baselineKeys = Set(
+            peerFirstSeenAt.compactMap { key, seenAt -> String? in
+                now.timeIntervalSince(seenAt) >= newPeerWindowSeconds ? key : nil
+            }
+        )
+
+        for peer in currentPeers where peerFirstSeenAt[peer.connectionKey] == nil {
+            peerFirstSeenAt[peer.connectionKey] = now
+        }
+
+        return RequestOriginFormatter.summarize(currentPeers: currentPeers, baselineKeys: baselineKeys)
+    }
+
+    private func isOriginAllowedByGuard(_ origin: RequestOriginSummary) -> (allowed: Bool, reason: String) {
+        guard config.requireAutomationClientRunning else {
+            return (true, "未启用进程守护")
+        }
+
+        // Case 1: We captured active peer connection(s) directly on Chrome's DevTools port.
+        if !origin.peers.isEmpty {
+            if let matchedPeer = origin.peers.first(where: { $0.matchesKeywords(config.allowedClientKeywords) != nil }),
+               let kw = matchedPeer.matchesKeywords(config.allowedClientKeywords) {
+                return (true, "连接来源命中白名单(\(kw), pid=\(matchedPeer.pid))")
+            }
+
+            // If we explicitly caught a brand-new TCP peer on DevToolsActivePort and it is NOT whitelisted, block it!
+            if origin.isNewlyDetected {
+                return (false, "检测到非白名单来源连入调试端口：\(origin.detailedDescription)")
+            }
+        }
+
+        // Case 2: Fallback when socket peer couldn't be attributed (e.g. custom --user-data-dir or transient socket).
+        refreshDetectedClients()
+        if let firstClient = detectedClients.first {
+            return (true, "进程表命中白名单(\(firstClient.matchedKeyword), pid=\(firstClient.pid))")
+        }
+
+        return (false, "未发现本机白名单自动化进程（\(config.allowedClientKeywords.joined(separator: ", "))）")
+    }
+
     private func performScanTick() {
         let now = Date()
 
@@ -262,15 +344,20 @@ final class ApproveController: NSObject {
         var confirmedAny = false
         for (fingerprint, state) in activeDialogs where !currentFingerprints.contains(fingerprint) {
             if state.attempts > 0 {
+                // Promote approved peers into the established baseline so future dialogs diff cleanly.
+                for peer in state.origin.peers {
+                    peerFirstSeenAt[peer.connectionKey] = .distantPast
+                }
+
                 logger.log(
                     level: "APPROVED",
-                    "已自动批准 Chrome 远程调试弹窗（按钮：\(state.buttonLabel)，规则：\(state.matchedRule)，尝试：\(state.attempts) 次）",
+                    "已自动批准 Chrome 远程调试 | 来源：\(state.origin.detailedDescription) | 按钮：\(state.buttonLabel) | 规则：\(state.matchedRule) | 尝试：\(state.attempts) 次",
                     countAsApproval: true
                 )
                 if config.notifyOnApprove {
                     sendNotification(
                         title: "已自动批准 Chrome 远程调试",
-                        body: "点击了「\(state.buttonLabel)」（\(state.matchedRule)）"
+                        body: "来源：\(state.origin.shortDescription)"
                     )
                 }
                 confirmedAny = true
@@ -283,33 +370,43 @@ final class ApproveController: NSObject {
 
         guard !matchedDialogs.isEmpty else { return }
 
-        // 2. Enforce optional local automation client guard
-        if config.requireAutomationClientRunning {
-            refreshDetectedClients()
-            if detectedClients.isEmpty {
-                if now.timeIntervalSince(lastGuardSkipLogAt) > 10 {
-                    lastGuardSkipLogAt = now
-                    logger.log(
-                        level: "GUARD",
-                        "检测到 Chrome 远程调试弹窗，但未发现本机白名单自动化进程（\(config.allowedClientKeywords.joined(separator: ", "))），已跳过自动批准。"
-                    )
-                }
-                return
-            }
-        }
-
         let settleSeconds = Double(config.settleDelayMs) / 1000.0
         let retrySeconds = Double(config.retryIntervalMs) / 1000.0
 
         for dialog in matchedDialogs {
-            var state = activeDialogs[dialog.fingerprint] ?? DialogAttemptState(
-                firstSeenAt: now,
-                matchedRule: dialog.match.matchedRule,
-                buttonLabel: dialog.match.allowButtonLabel
-            )
+            var state: DialogAttemptState
+            if let existing = activeDialogs[dialog.fingerprint] {
+                state = existing
+                // If origin wasn't captured on the first tick, try once more before pressing.
+                if state.origin.peers.isEmpty {
+                    let updated = resolveOrigin(forBrowserPID: dialog.pid, bundleIdentifier: dialog.bundleIdentifier, now: now)
+                    if !updated.peers.isEmpty {
+                        state.origin = updated
+                    }
+                }
+            } else {
+                let origin = resolveOrigin(forBrowserPID: dialog.pid, bundleIdentifier: dialog.bundleIdentifier, now: now)
+                state = DialogAttemptState(
+                    firstSeenAt: now,
+                    matchedRule: dialog.match.matchedRule,
+                    buttonLabel: dialog.match.allowButtonLabel,
+                    origin: origin
+                )
+            }
 
             if state.gaveUp {
                 activeDialogs[dialog.fingerprint] = state
+                continue
+            }
+
+            // Enforce local automation source guard before approving.
+            let guardCheck = isOriginAllowedByGuard(state.origin)
+            if !guardCheck.allowed {
+                activeDialogs[dialog.fingerprint] = state
+                if now.timeIntervalSince(lastGuardSkipLogAt) > 10 {
+                    lastGuardSkipLogAt = now
+                    logger.log(level: "GUARD", "\(guardCheck.reason)，已跳过自动批准。")
+                }
                 continue
             }
 
@@ -324,7 +421,7 @@ final class ApproveController: NSObject {
                 activeDialogs[dialog.fingerprint] = state
                 logger.log(
                     level: "WARN",
-                    "连续尝试点击「\(dialog.match.allowButtonLabel)」\(state.attempts) 次后弹窗仍未关闭，已停止重试（请检查 Chrome 弹窗是否需手动处理）。"
+                    "连续尝试点击「\(dialog.match.allowButtonLabel)」\(state.attempts) 次后弹窗仍未关闭（来源：\(state.origin.detailedDescription)），已停止重试。"
                 )
                 continue
             }
@@ -342,13 +439,12 @@ final class ApproveController: NSObject {
             if err != .success {
                 logger.log(
                     level: "WARN",
-                    "执行 AXPress 失败（AXError=\(err.rawValue)，第 \(state.attempts) 次，按钮：\(dialog.match.allowButtonLabel)）。"
+                    "执行 AXPress 失败（AXError=\(err.rawValue)，第 \(state.attempts) 次，按钮：\(dialog.match.allowButtonLabel)，来源：\(state.origin.shortDescription)）。"
                 )
             } else if state.attempts == 1 {
-                let clientInfo = detectedClients.first.map { "\($0.matchedKeyword)(pid=\($0.pid))" } ?? "无进程限制"
                 logger.log(
                     level: "INFO",
-                    "触发自动批准：pid=\(dialog.pid) 按钮=\(dialog.match.allowButtonLabel) 规则=\(dialog.match.matchedRule) 触发校验=\(clientInfo)"
+                    "触发自动批准：pid=\(dialog.pid) 按钮=\(dialog.match.allowButtonLabel) 规则=\(dialog.match.matchedRule) 来源=\(state.origin.detailedDescription) 校验=\(guardCheck.reason)"
                 )
             }
         }
@@ -519,7 +615,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         // Safety & behavior options
         let clientGuardItem = NSMenuItem(
-            title: "仅本机 MCP/自动化运行时放行",
+            title: "仅本机白名单 MCP/自动化来源放行",
             action: #selector(handleToggleClientGuard),
             keyEquivalent: ""
         )
@@ -527,20 +623,32 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         clientGuardItem.state = controller.config.requireAutomationClientRunning ? .on : .off
         menu.addItem(clientGuardItem)
 
-        let clientCount = controller.detectedClients.count
-        let clientSummaryTitle: String
-        if clientCount > 0 {
-            let uniqueNames = Array(Set(controller.detectedClients.map(\.matchedKeyword))).sorted().joined(separator: ", ")
-            clientSummaryTitle = "  ↳ 已检测到 \(clientCount) 个进程（\(uniqueNames)）"
+        let peers = controller.activeDevToolsPeers
+        if peers.isEmpty {
+            let clientCount = controller.detectedClients.count
+            let clientSummaryTitle: String
+            if clientCount > 0 {
+                let uniqueNames = Array(Set(controller.detectedClients.map(\.matchedKeyword))).sorted().joined(separator: ", ")
+                clientSummaryTitle = "  ↳ 已检测到 \(clientCount) 个白名单进程（\(uniqueNames)）"
+            } else {
+                clientSummaryTitle = "  ↳ 当前未检测到活跃调试连接或白名单进程"
+            }
+            let clientInfoItem = NSMenuItem(title: clientSummaryTitle, action: nil, keyEquivalent: "")
+            clientInfoItem.isEnabled = false
+            menu.addItem(clientInfoItem)
         } else {
-            clientSummaryTitle = "  ↳ 当前未检测到白名单自动化进程"
+            let peerSummary = RequestOriginFormatter.summarize(currentPeers: peers, baselineKeys: [])
+            let peerInfoItem = NSMenuItem(
+                title: "  ↳ 活跃调试来源：\(peerSummary.shortDescription)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            peerInfoItem.isEnabled = false
+            menu.addItem(peerInfoItem)
         }
-        let clientInfoItem = NSMenuItem(title: clientSummaryTitle, action: nil, keyEquivalent: "")
-        clientInfoItem.isEnabled = false
-        menu.addItem(clientInfoItem)
 
         let notifyItem = NSMenuItem(
-            title: "批准后发送系统通知",
+            title: "批准后发送系统通知（含来源）",
             action: #selector(handleToggleNotify),
             keyEquivalent: ""
         )
@@ -571,7 +679,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             for rec in records {
                 let ts = controller.logger.formatTimestamp(rec.timestamp)
-                let shortMsg = rec.message.count > 72 ? String(rec.message.prefix(72)) + "…" : rec.message
+                let shortMsg = rec.message.count > 96 ? String(rec.message.prefix(96)) + "…" : rec.message
                 let item = NSMenuItem(title: "[\(ts)] [\(rec.level)] \(shortMsg)", action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 recentSubmenu.addItem(item)
@@ -588,7 +696,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         openCfgItem.target = self
         menu.addItem(openCfgItem)
 
-        let diagItem = NSMenuItem(title: "诊断当前 Chrome 原生弹窗", action: #selector(handleDiagnostic), keyEquivalent: "")
+        let diagItem = NSMenuItem(title: "诊断当前 Chrome 原生弹窗与来源", action: #selector(handleDiagnostic), keyEquivalent: "")
         diagItem.target = self
         menu.addItem(diagItem)
 
